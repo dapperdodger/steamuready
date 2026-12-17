@@ -23,6 +23,17 @@ const REGIONS = {
 
 const OVERVIEW_TTL = 60 * 60 * 1000; // 1 h
 
+// Write an incrementally-extended overview map back to Redis WITHOUT resetting
+// its expiry. Re-setting with a fresh PX on every incremental fill meant that
+// under steady traffic (new games trickling in) the key never expired, so
+// prices could stay stale for hours — e.g. missing the start of a Steam sale.
+// XX: only overwrite if the key still exists. If it expired between our read
+// and this write, drop the write: what we read is old, and the next request
+// rebuilds the cache from fresh ITAD data with a full TTL.
+async function mergeIntoOverviewCache(overviewKey, overviewMap) {
+  await redis.set(overviewKey, JSON.stringify([...overviewMap.entries()]), 'KEEPTTL', 'XX');
+}
+
 // ── Resolve titles to itad_ids via exact Steam App ID matching, falling
 // back to ITAD's fuzzy title lookup only for what can't be resolved exactly.
 // Returns { [titleLower]: entry } for all resolved titles.
@@ -282,7 +293,7 @@ async function getDealsForTitles(titles, cc = 'us', shops = [], { inlineResolveC
       console.log(`[Store/${cc}/${shopsKey}] fetching ${missing.length} new entries (incremental)…`);
       const pairs = await fetchOverviewAPI(missing, cc, shops);
       pairs.forEach(([id, item]) => overviewMap.set(id, item));
-      await redis.set(overviewKey, JSON.stringify([...overviewMap.entries()]), 'PX', OVERVIEW_TTL);
+      await mergeIntoOverviewCache(overviewKey, overviewMap);
     } else {
       console.log(`[Store/${cc}/${shopsKey}] overview cache hit (${overviewMap.size} entries)`);
     }
@@ -378,7 +389,12 @@ async function getShops(cc = 'us') {
 
 async function clearCache() {
   _shopsCache.clear();
-  await Promise.all([delPattern('store:overview:*'), igdb.clearCache()]);
+  await Promise.all([clearPriceCache(), igdb.clearCache()]);
+}
+
+// Prices only — leaves ratings/shops intact. Used by POST /api/refresh?scope=prices.
+async function clearPriceCache() {
+  await delPattern('store:overview:*');
 }
 
 // ── Price lookup by itad_id (wishlist/owned games) ────────────────────────────
@@ -434,7 +450,8 @@ async function getDealsForItadIds(itadIds, cc = 'us', shops = []) {
   if (missing.length) {
     const pairs = await fetchOverviewAPI(missing, cc, shops);
     pairs.forEach(([id, item]) => overviewMap.set(id, item));
-    await redis.set(overviewKey, JSON.stringify([...overviewMap.entries()]), 'PX', OVERVIEW_TTL);
+    if (overviewRaw) await mergeIntoOverviewCache(overviewKey, overviewMap);
+    else await redis.set(overviewKey, JSON.stringify([...overviewMap.entries()]), 'PX', OVERVIEW_TTL);
   }
 
   const result = new Map();
@@ -450,5 +467,5 @@ module.exports = {
   getDealsForTitles, getDealsForItadIds, buildItadIdEntry,
   resolveSteamAppIdsToItadIds, resolveSteamAppIdsToItadIdsStrict, buildExactEntry, buildFallbackEntry, splitForInlineResolution,
   persistGameTitles,
-  getShops, clearCache, REGIONS, STEAM_SHOP_ID,
+  getShops, clearCache, clearPriceCache, mergeIntoOverviewCache, REGIONS, STEAM_SHOP_ID,
 };

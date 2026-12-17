@@ -505,13 +505,25 @@ app.post('/api/refresh', async (req, res) => {
   if (auth !== `Bearer ${secret}`) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
+  // ?scope=prices flushes only price data (ITAD overview, Epic freebies, and
+  // the correlation cache built from them) — use it when a Steam sale goes
+  // live. It leaves EmuReady listings, ratings and shops alone, so it doesn't
+  // trigger a full EmuReady re-download in the middle of a traffic spike.
+  if (req.query.scope === 'prices') {
+    await Promise.all([
+      store.clearPriceCache(),
+      epic.clearCache(),
+      delPattern('corr:*'),
+    ]);
+    return res.json({ ok: true, scope: 'prices', message: 'Price caches cleared. Next request will re-fetch prices.' });
+  }
   await Promise.all([
     emuready.clearCache(),
     store.clearCache(),
     epic.clearCache(),
     delPattern('corr:*'),
   ]);
-  res.json({ ok: true, message: 'Cache cleared. Next request will re-fetch.' });
+  res.json({ ok: true, scope: 'all', message: 'Cache cleared. Next request will re-fetch.' });
 });
 
 // ── Status ────────────────────────────────────────────────────────────────────
