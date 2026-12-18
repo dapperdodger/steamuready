@@ -79,3 +79,105 @@ test('getSteamPrices returns rows of any age for one region', async () => {
   assert.strictEqual(r.discountPercent, 10);
   assert.strictEqual(r.checkedAt.getTime(), old.getTime());
 });
+
+// ── Task 3: fetch + pass runner ──────────────────────────────────────────────
+const IDS = Array.from({ length: 120 }, (_, i) => `${PREFIX}p${i}`); // 3 batches of 50/50/20
+const priceFor = (id, cc) => ({ steamAppId: id, currency: cc === 'fr' ? 'EUR' : 'USD', finalCents: 499, initialCents: 999, discountPercent: 50 });
+const okFetch = async (ids, cc) => ({ ok: true, prices: ids.map(id => priceFor(id, cc)) });
+function passOpts(extra = {}) {
+  const lines = [];
+  return {
+    lines,
+    opts: { regions: ['us', 'fr'], appIds: IDS, fetchBatch: okFetch, sleep: async () => {}, backoffMs: [0, 0, 0], log: l => lines.push(l), ...extra },
+  };
+}
+
+test('runPass upserts every priced app and reports ok', async () => {
+  const { opts } = passOpts();
+  const r = await steamPrices.runPass(opts);
+  assert.strictEqual(r.status, 'ok');
+  assert.strictEqual(r.batches, 6);
+  assert.strictEqual(r.failedBatches, 0);
+  assert.strictEqual((await steamPrices.getSteamPrices(IDS, 'us')).size, 120);
+  assert.strictEqual((await steamPrices.getSteamPrices(IDS, 'fr')).size, 120);
+});
+
+test('runPass writes no row when Steam has no price_overview for a region', async () => {
+  const missing = `${PREFIX}regional-only`;
+  const { opts } = passOpts({
+    appIds: [missing],
+    fetchBatch: async (ids, cc) => ({ ok: true, prices: cc === 'fr' ? [] : ids.map(id => priceFor(id, cc)) }),
+  });
+  const r = await steamPrices.runPass(opts);
+  assert.strictEqual(r.failedBatches, 0);
+  assert.strictEqual((await steamPrices.getSteamPrices([missing], 'us')).size, 1);
+  assert.strictEqual((await steamPrices.getSteamPrices([missing], 'fr')).size, 0);
+});
+
+test('runPass treats success:false apps as unpriced, not as a batch failure', () => {
+  const out = steamPrices.parseSteamBatch({
+    1: { success: false },
+    2: { success: true, data: { price_overview: { currency: 'USD', initial: 999, final: 499, discount_percent: 50 } } },
+    3: { success: true, data: [] },
+  });
+  assert.deepStrictEqual(out, [{ steamAppId: '2', currency: 'USD', finalCents: 499, initialCents: 999, discountPercent: 50 }]);
+});
+
+test('runPass retries a rate-limited batch and succeeds', async () => {
+  const seen = new Set();
+  const { opts } = passOpts({
+    fetchBatch: async (ids, cc) => {
+      const key = cc + ids[0];
+      if (!seen.has(key)) { seen.add(key); return { ok: false, status: 429 }; }
+      return okFetch(ids, cc);
+    },
+  });
+  const r = await steamPrices.runPass(opts);
+  assert.strictEqual(r.failedBatches, 0);
+  assert.ok(r.rateLimited >= 1);
+  assert.strictEqual(r.status, 'ok');
+});
+
+test('runPass skips a batch that exhausts retries', async () => {
+  const { opts } = passOpts({
+    fetchBatch: async (ids, cc) => (cc === 'us' && ids[0] === IDS[50] ? { ok: false, status: 503 } : okFetch(ids, cc)),
+  });
+  const r = await steamPrices.runPass(opts);
+  assert.strictEqual(r.failedBatches, 1);
+  assert.strictEqual(r.status, 'ok');
+});
+
+test('runPass aborts after 3 consecutive failed batches', async () => {
+  let calls = 0;
+  const { opts } = passOpts({ fetchBatch: async () => { calls++; return { ok: false, status: 403 }; } });
+  const r = await steamPrices.runPass(opts);
+  assert.strictEqual(r.status, 'aborted');
+  assert.strictEqual(r.failedBatches, 3);
+  assert.strictEqual(calls, 3 * 4); // 3 batches × (1 try + 3 retries), nothing after
+});
+
+test('runPass clears corr:* only when prices changed', async () => {
+  const ids = [`${PREFIX}corr-a`, `${PREFIX}corr-b`];
+  await redis.set('corr:test:steamprices', '1', 'PX', 60000);
+  await steamPrices.runPass(passOpts({ appIds: ids }).opts);
+  assert.strictEqual(await redis.exists('corr:test:steamprices'), 0);
+  await redis.set('corr:test:steamprices', '1', 'PX', 60000);
+  await steamPrices.runPass(passOpts({ appIds: ids }).opts);
+  assert.strictEqual(await redis.exists('corr:test:steamprices'), 1);
+  await redis.del('corr:test:steamprices');
+});
+
+test('runPass logs exactly one steam_price_pass line with all fields', async () => {
+  const { opts, lines } = passOpts({ appIds: [`${PREFIX}log-a`] });
+  await steamPrices.runPass(opts);
+  assert.strictEqual(lines.length, 1);
+  const parsed = JSON.parse(lines[0]);
+  assert.deepStrictEqual(Object.keys(parsed).sort(),
+    ['apps', 'batches', 'changedRows', 'durationS', 'event', 'failedBatches', 'rateLimited', 'regions', 'status'].sort());
+  assert.strictEqual(parsed.event, 'steam_price_pass');
+  assert.strictEqual(parsed.regions, 2);
+  assert.strictEqual(parsed.apps, 1);
+  const last = steamPrices.getLastPass();
+  assert.strictEqual(last.lastStatus, 'ok');
+  assert.ok(last.lastPassAt);
+});
