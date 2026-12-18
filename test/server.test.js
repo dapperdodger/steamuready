@@ -49,3 +49,11 @@ test('POST /api/refresh rejects a wrong secret even with scope=prices', async ()
     process.env.REFRESH_SECRET = prev;
   }
 });
+
+test('GET /api/status includes steamPrices.lastPassAt and lastStatus', async () => {
+  const res = await request(app).get('/api/status');
+  assert.strictEqual(res.status, 200);
+  assert.ok(res.body.steamPrices, 'steamPrices missing from /api/status');
+  assert.ok('lastPassAt' in res.body.steamPrices);
+  assert.ok('lastStatus' in res.body.steamPrices);
+});

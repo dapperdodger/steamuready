@@ -192,8 +192,41 @@ async function runPass({
   return result;
 }
 
+// ── Scheduler ─────────────────────────────────────────────────────────────────
+// Runs a pass shortly after boot, then again intervalMs after each pass ends
+// (self-rescheduling, so passes never overlap). The advisory lock makes only
+// one ECS task run a given pass; the other skips it.
+function startSteamPriceJob({ intervalMs = 30 * 60 * 1000, initialDelayMs = 2 * 60 * 1000, runPassFn = runPass } = {}) {
+  if (!steamOverlayEnabled()) {
+    console.log('[steamPrices] STEAM_PRICES_ENABLED=false — live Steam price job disabled');
+    return { stop() {} };
+  }
+  const { tryWithAdvisoryLock } = require('./db');
+  let timer = null;
+  let stopped = false;
+
+  async function tick() {
+    try {
+      await tryWithAdvisoryLock(STEAM_PRICE_LOCK_ID, async () => {
+        await runPassFn({ appIds: await listSteamAppIds() });
+      }, () => console.log('[steamPrices] another task holds the lock — skipping this pass'), { retries: 0 });
+    } catch (e) {
+      console.error('[steamPrices] pass failed:', e.message);
+      console.log(JSON.stringify({
+        event: 'steam_price_pass', status: 'aborted', regions: 0, apps: 0,
+        batches: 0, failedBatches: 0, rateLimited: 0, changedRows: 0, durationS: 0,
+      }));
+      lastPass = { lastPassAt: new Date().toISOString(), lastStatus: 'aborted' };
+    }
+    if (!stopped) timer = setTimeout(tick, intervalMs);
+  }
+
+  timer = setTimeout(tick, initialDelayMs);
+  return { stop() { stopped = true; clearTimeout(timer); } };
+}
+
 module.exports = {
   upsertSteamPrices, getSteamPrices, listSteamAppIds,
   parseSteamBatch, fetchSteamBatch, runPass, getLastPass, steamOverlayEnabled,
-  STEAM_PRICE_LOCK_ID,
+  startSteamPriceJob, STEAM_PRICE_LOCK_ID,
 };

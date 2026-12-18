@@ -181,3 +181,31 @@ test('runPass logs exactly one steam_price_pass line with all fields', async () 
   assert.strictEqual(last.lastStatus, 'ok');
   assert.ok(last.lastPassAt);
 });
+
+// ── Task 5: scheduler ────────────────────────────────────────────────────────
+const wait = ms => new Promise(r => setTimeout(r, ms));
+
+test('startSteamPriceJob does nothing when STEAM_PRICES_ENABLED=false', async () => {
+  const prev = process.env.STEAM_PRICES_ENABLED;
+  process.env.STEAM_PRICES_ENABLED = 'false';
+  let count = 0;
+  const job = steamPrices.startSteamPriceJob({ initialDelayMs: 0, runPassFn: async () => { count++; } });
+  try {
+    await wait(50);
+    assert.strictEqual(count, 0);
+  } finally {
+    job.stop();
+    if (prev === undefined) delete process.env.STEAM_PRICES_ENABLED; else process.env.STEAM_PRICES_ENABLED = prev;
+  }
+});
+
+test('startSteamPriceJob runs a pass via runPassFn when enabled', async () => {
+  let count = 0;
+  const job = steamPrices.startSteamPriceJob({ initialDelayMs: 0, runPassFn: async () => { count++; } });
+  try {
+    await wait(300);
+    assert.strictEqual(count, 1);
+  } finally {
+    job.stop();
+  }
+});

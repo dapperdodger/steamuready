@@ -8,6 +8,7 @@ const { isAllowedEmulator } = emuready;
 const store = require('./services/store');
 const epic = require('./services/epic');
 const steamcontroller = require('./services/steamcontroller');
+const steamPrices = require('./services/steamPrices');
 const { redis, delPattern } = require('./services/cache');
 const db = require('./services/db');
 const { sessionMiddleware } = require('./middleware/session');
@@ -528,7 +529,7 @@ app.post('/api/refresh', async (req, res) => {
 
 // ── Status ────────────────────────────────────────────────────────────────────
 app.get('/api/status', (req, res) => {
-  res.json({ status: 'ok', time: new Date().toISOString(), ctrlCacheReady });
+  res.json({ status: 'ok', time: new Date().toISOString(), ctrlCacheReady, steamPrices: steamPrices.getLastPass() });
 });
 
 // ── Background cache warm-up ──────────────────────────────────────────────────
@@ -600,6 +601,7 @@ async function start() {
   const server = app.listen(PORT, () => {
     console.log(`\n🎮  SteamUReady Running`);
     warmCaches();
+    steamPrices.startSteamPriceJob();
 
     setInterval(() => {
       priceAlerts.runTick().catch(e => console.error('[priceAlerts] tick failed:', e.message));
