@@ -209,3 +209,49 @@ test('startSteamPriceJob runs a pass via runPassFn when enabled', async () => {
     job.stop();
   }
 });
+
+// ── Final review fixes ───────────────────────────────────────────────────────
+test('upsertSteamPrices treats the same discount after a 24h gap as a new sale', async () => {
+  const later = new Date(T1.getTime() + 25 * 60 * 60000);
+  await steamPrices.upsertSteamPrices([row('gap', 75)], T1);
+  await steamPrices.upsertSteamPrices([row('gap', 75)], later);
+  assert.strictEqual((await get('gap')).discountSeenAt.getTime(), later.getTime());
+});
+
+test('upsertSteamPrices keeps discount_seen_at across a gap shorter than 24h', async () => {
+  const later = new Date(T1.getTime() + 3 * 60 * 60000);
+  await steamPrices.upsertSteamPrices([row('shortgap', 75)], T1);
+  await steamPrices.upsertSteamPrices([row('shortgap', 75)], later);
+  assert.strictEqual((await get('shortgap')).discountSeenAt.getTime(), T1.getTime());
+});
+
+test('runPass clears corr:* after each region that changed', async () => {
+  const id = `${PREFIX}per-region`;
+  const key = 'corr:test:per-region';
+  await redis.set(key, '1', 'PX', 60000);
+  let existedDuringFr = null;
+  const { opts } = passOpts({
+    appIds: [id],
+    fetchBatch: async (ids, cc) => {
+      if (cc === 'fr') existedDuringFr = await redis.exists(key);
+      return okFetch(ids, cc);
+    },
+  });
+  await steamPrices.runPass(opts);
+  assert.strictEqual(existedDuringFr, 0);
+  await redis.del(key);
+});
+
+test('startSteamPriceJob schedules the next pass intervalMs after the previous one started', async () => {
+  let count = 0;
+  const job = steamPrices.startSteamPriceJob({
+    initialDelayMs: 0, intervalMs: 300,
+    runPassFn: async () => { count++; await wait(150); },
+  });
+  try {
+    await wait(400); // start-to-start: 2nd pass at ~300 ms; end-to-start would be ~450 ms
+    assert.strictEqual(count, 2);
+  } finally {
+    job.stop();
+  }
+});

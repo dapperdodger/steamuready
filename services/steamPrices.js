@@ -29,7 +29,10 @@ function toRow(r) {
 // Upsert one batch of Steam prices checked at `now`. Returns how many rows were
 // inserted or had their price/discount change.
 // discount_seen_at: NULL when not discounted; kept while the same discount
-// continues; set to `now` when a discount starts or changes to another value.
+// continues; set to `now` when a discount starts or changes to another value,
+// or when the same discount reappears after a gap of more than 24h in our data
+// (we can't tell whether the old sale ended in between, so treat it as new
+// rather than silently suppressing sale_period alerts for a later sale).
 async function upsertSteamPrices(rows, now) {
   if (!rows.length) return 0;
   const cols = ['steam_app_id', 'cc', 'currency', 'final_cents', 'initial_cents', 'discount_percent'];
@@ -62,6 +65,7 @@ async function upsertSteamPrices(rows, now) {
         discount_seen_at = CASE
           WHEN EXCLUDED.discount_percent = 0 THEN NULL
           WHEN sp.discount_percent = EXCLUDED.discount_percent AND sp.discount_seen_at IS NOT NULL
+               AND sp.checked_at >= EXCLUDED.checked_at - INTERVAL '24 hours'
             THEN sp.discount_seen_at
           ELSE EXCLUDED.checked_at
         END,
@@ -156,8 +160,10 @@ async function runPass({
   const result = { status: 'ok', regions: regions.length, apps: appIds.length, batches: 0, failedBatches: 0, rateLimited: 0, changedRows: 0 };
   let consecutiveFailures = 0;
   let first = true;
+  let uncleared = 0; // rows changed since corr:* was last cleared
 
   outer: for (const cc of regions) {
+    if (uncleared > 0) { await delPattern('corr:*'); uncleared = 0; }
     for (let i = 0; i < appIds.length; i += BATCH_SIZE) {
       const batch = appIds.slice(i, i + BATCH_SIZE);
       if (!first) await sleep(gapMs);
@@ -181,11 +187,15 @@ async function runPass({
       }
       consecutiveFailures = 0;
       // Upsert as we go, so a pass that aborts later still refreshed what it got.
-      result.changedRows += await upsertSteamPrices(res.prices.map(p => ({ ...p, cc })), now());
+      const changed = await upsertSteamPrices(res.prices.map(p => ({ ...p, cc })), now());
+      result.changedRows += changed;
+      uncleared += changed;
     }
   }
 
-  if (result.changedRows > 0) await delPattern('corr:*');
+  // Cleared after each region (above) and once more here, so a change shows up
+  // in the games list within a region's run (~3 min) instead of a whole pass.
+  if (uncleared > 0) await delPattern('corr:*');
   result.durationS = Math.round((Date.now() - started) / 1000);
   log(JSON.stringify({ event: 'steam_price_pass', ...result }));
   lastPass = { lastPassAt: new Date().toISOString(), lastStatus: result.status };
@@ -193,8 +203,9 @@ async function runPass({
 }
 
 // ── Scheduler ─────────────────────────────────────────────────────────────────
-// Runs a pass shortly after boot, then again intervalMs after each pass ends
-// (self-rescheduling, so passes never overlap). The advisory lock makes only
+// Runs a pass shortly after boot, then every intervalMs measured start to start;
+// a pass that overruns is followed immediately by the next (self-rescheduling,
+// so passes never overlap). The advisory lock makes only
 // one ECS task run a given pass; the other skips it.
 function startSteamPriceJob({ intervalMs = 30 * 60 * 1000, initialDelayMs = 2 * 60 * 1000, runPassFn = runPass } = {}) {
   if (!steamOverlayEnabled()) {
@@ -206,6 +217,7 @@ function startSteamPriceJob({ intervalMs = 30 * 60 * 1000, initialDelayMs = 2 * 
   let stopped = false;
 
   async function tick() {
+    const startedAt = Date.now();
     try {
       await tryWithAdvisoryLock(STEAM_PRICE_LOCK_ID, async () => {
         await runPassFn({ appIds: await listSteamAppIds() });
@@ -218,7 +230,8 @@ function startSteamPriceJob({ intervalMs = 30 * 60 * 1000, initialDelayMs = 2 * 
       }));
       lastPass = { lastPassAt: new Date().toISOString(), lastStatus: 'aborted' };
     }
-    if (!stopped) timer = setTimeout(tick, intervalMs);
+    // Start-to-start: a ~30 min pass must not stretch the cycle to ~60 min.
+    if (!stopped) timer = setTimeout(tick, Math.max(0, intervalMs - (Date.now() - startedAt)));
   }
 
   timer = setTimeout(tick, initialDelayMs);

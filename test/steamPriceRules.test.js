@@ -117,3 +117,10 @@ test('applySteamPrice does not mutate its input', () => {
   applySteamPrice(item, steamRow(), ctx());
   assert.deepStrictEqual(item, before);
 });
+
+test('applySteamPrice does not reuse an old discount_seen_at for a later sale at the same percent', () => {
+  const row = steamRow({ cut: 75, seen: new Date(NOW.getTime() - 4 * 86400000), ageMin: 3 * 24 * 60 });
+  const itadTs = new Date(NOW.getTime() - 60 * 60000).toISOString();
+  const out = applySteamPrice(itadItem({ price: 3.74, cut: 75, ts: itadTs }), row, ctx());
+  assert.strictEqual(out.current.timestamp, itadTs);
+});

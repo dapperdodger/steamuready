@@ -5,6 +5,10 @@
 
 const STEAM_SHOP_ID = 61; // same as store.STEAM_SHOP_ID (not required, to avoid a cycle)
 const FRESH_MS = 90 * 60 * 1000;
+// ITAD noticing a change more than this long after our last Steam check means
+// we can't know it's the deal we saw (the sale may have ended and restarted
+// at the same percent), so our discount_seen_at no longer applies.
+const SAME_DEAL_GAP_MS = 24 * 60 * 60 * 1000;
 
 function isFresh(row, now) {
   return !!row && now.getTime() - new Date(row.checkedAt).getTime() <= FRESH_MS;
@@ -38,7 +42,10 @@ function applySteamPrice(item, row, { shops, steamAppId, now }) {
 
   const current = item.current;
   const itadIsSteam = current.shop?.id === STEAM_SHOP_ID;
-  const sameSteamDeal = itadIsSteam && row.discountSeenAt && current.cut === row.discountPercent;
+  const itadNoticedLongAfterUs = current.timestamp &&
+    new Date(current.timestamp).getTime() - new Date(row.checkedAt).getTime() > SAME_DEAL_GAP_MS;
+  const sameSteamDeal = itadIsSteam && row.discountSeenAt && current.cut === row.discountPercent &&
+    !itadNoticedLongAfterUs;
 
   if (!isFresh(row, now)) {
     // Prices from a stale row are never used, but keep dealSince stable for a
