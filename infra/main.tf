@@ -31,7 +31,7 @@ resource "aws_vpc" "main" {
   cidr_block           = "10.0.0.0/16"
   enable_dns_support   = true
   enable_dns_hostnames = true
-  tags = { Name = local.app_name }
+  tags                 = { Name = local.app_name }
 }
 
 resource "aws_subnet" "public" {
@@ -40,7 +40,7 @@ resource "aws_subnet" "public" {
   cidr_block              = cidrsubnet("10.0.0.0/16", 8, count.index)
   availability_zone       = data.aws_availability_zones.available.names[count.index]
   map_public_ip_on_launch = true
-  tags = { Name = "${local.app_name}-public-${count.index}" }
+  tags                    = { Name = "${local.app_name}-public-${count.index}" }
 }
 
 resource "aws_subnet" "private" {
@@ -48,7 +48,7 @@ resource "aws_subnet" "private" {
   vpc_id            = aws_vpc.main.id
   cidr_block        = cidrsubnet("10.0.0.0/16", 8, count.index + 10)
   availability_zone = data.aws_availability_zones.available.names[count.index]
-  tags = { Name = "${local.app_name}-private-${count.index}" }
+  tags              = { Name = "${local.app_name}-private-${count.index}" }
 }
 
 data "aws_availability_zones" "available" {}
@@ -287,8 +287,8 @@ resource "aws_ecs_task_definition" "app" {
     # add them to the Secrets Manager blob referenced by AWS_SECRETS_ARN (or as plain
     # `environment` entries below, for the non-secret ones) before deploying this feature.
     environment = [
-      { name = "NODE_ENV",        value = "production" },
-      { name = "PORT",            value = "3000" },
+      { name = "NODE_ENV", value = "production" },
+      { name = "PORT", value = "3000" },
       { name = "AWS_SECRETS_ARN", value = local.secrets_arn },
     ]
 
@@ -423,13 +423,13 @@ resource "random_password" "db_password" {
 }
 
 resource "aws_db_instance" "main" {
-  identifier             = local.app_name
-  engine                 = "postgres"
-  engine_version         = "16"
-  instance_class         = "db.t4g.micro"
-  allocated_storage      = 20
-  storage_type           = "gp2"
-  storage_encrypted      = true
+  identifier        = local.app_name
+  engine            = "postgres"
+  engine_version    = "16"
+  instance_class    = "db.t4g.micro"
+  allocated_storage = 20
+  storage_type      = "gp2"
+  storage_encrypted = true
 
   db_name  = "steamuready"
   username = "steamuready"
@@ -465,4 +465,114 @@ output "database_url" {
   description = "Paste this into the DATABASE_URL secret in Secrets Manager"
   value       = "postgresql://steamuready:${random_password.db_password.result}@${aws_db_instance.main.address}:5432/steamuready"
   sensitive   = true
+}
+
+# ── Live Steam price job: metrics, alarms, email ─────────────────────────────
+# The job logs one JSON line per pass:
+#   {"event":"steam_price_pass","status":"ok|aborted","batches":B,"failedBatches":F,...}
+# See docs/superpowers/specs/2026-12-17-steam-live-prices-design.md.
+locals {
+  metrics_namespace = "SteamUReady"
+}
+
+resource "aws_cloudwatch_log_metric_filter" "steam_price_pass_ok" {
+  name           = "SteamPricePassOk"
+  log_group_name = aws_cloudwatch_log_group.app.name
+  pattern        = "{ $.event = \"steam_price_pass\" && $.status = \"ok\" }"
+
+  metric_transformation {
+    name      = "SteamPricePassOk"
+    namespace = local.metrics_namespace
+    value     = "1"
+  }
+}
+
+resource "aws_cloudwatch_log_metric_filter" "steam_price_batches" {
+  name           = "SteamPriceBatches"
+  log_group_name = aws_cloudwatch_log_group.app.name
+  pattern        = "{ $.event = \"steam_price_pass\" }"
+
+  metric_transformation {
+    name      = "SteamPriceBatches"
+    namespace = local.metrics_namespace
+    value     = "$.batches"
+  }
+}
+
+resource "aws_cloudwatch_log_metric_filter" "steam_price_failed_batches" {
+  name           = "SteamPriceFailedBatches"
+  log_group_name = aws_cloudwatch_log_group.app.name
+  pattern        = "{ $.event = \"steam_price_pass\" }"
+
+  metric_transformation {
+    name      = "SteamPriceFailedBatches"
+    namespace = local.metrics_namespace
+    value     = "$.failedBatches"
+  }
+}
+
+resource "aws_sns_topic" "alerts" {
+  name = "${local.app_name}-alerts"
+}
+
+resource "aws_sns_topic_subscription" "alerts_email" {
+  topic_arn = aws_sns_topic.alerts.arn
+  protocol  = "email"
+  endpoint  = var.alert_email
+}
+
+# Fires if no successful pass is logged for 90 min — also covers the job or
+# the whole app being down, since missing data counts as breaching.
+resource "aws_cloudwatch_metric_alarm" "steam_prices_no_successful_pass" {
+  alarm_name          = "steam-prices-no-successful-pass"
+  alarm_description   = "No successful live Steam price pass in 90 minutes. Site has fallen back to ITAD prices."
+  namespace           = local.metrics_namespace
+  metric_name         = "SteamPricePassOk"
+  statistic           = "Sum"
+  period              = 1800
+  evaluation_periods  = 3
+  datapoints_to_alarm = 3
+  comparison_operator = "LessThanThreshold"
+  threshold           = 1
+  treat_missing_data  = "breaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  ok_actions          = [aws_sns_topic.alerts.arn]
+}
+
+resource "aws_cloudwatch_metric_alarm" "steam_prices_failure_ratio" {
+  alarm_name          = "steam-prices-failure-ratio"
+  alarm_description   = "More than 20% of live Steam price requests failed in a pass (rate limiting or Steam errors)."
+  evaluation_periods  = 1
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = 0.2
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  ok_actions          = [aws_sns_topic.alerts.arn]
+
+  metric_query {
+    id          = "ratio"
+    expression  = "IF(batches > 0, failed / batches, 0)"
+    label       = "Failed batch ratio"
+    return_data = true
+  }
+
+  metric_query {
+    id = "failed"
+    metric {
+      namespace   = local.metrics_namespace
+      metric_name = "SteamPriceFailedBatches"
+      stat        = "Sum"
+      period      = 1800
+    }
+  }
+
+  metric_query {
+    id = "batches"
+    metric {
+      namespace   = local.metrics_namespace
+      metric_name = "SteamPriceBatches"
+      stat        = "Sum"
+      period      = 1800
+    }
+  }
 }

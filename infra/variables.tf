@@ -17,3 +17,8 @@ variable "zone_id" {
   description = "Route 53 hosted zone ID for the domain"
   type        = string
 }
+
+variable "alert_email" {
+  description = "Email address that receives CloudWatch alarm notifications (keep in terraform.tfvars, not committed)"
+  type        = string
+}

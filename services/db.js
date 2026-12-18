@@ -132,6 +132,18 @@ async function init() {
     ALTER TABLE users ADD COLUMN IF NOT EXISTS steam_persona_name TEXT;
     ALTER TABLE wishlist_items ADD COLUMN IF NOT EXISTS source TEXT DEFAULT 'manual';
 
+    CREATE TABLE IF NOT EXISTS steam_prices (
+      steam_app_id      TEXT        NOT NULL,
+      cc                TEXT        NOT NULL,
+      currency          TEXT        NOT NULL,
+      final_cents       INTEGER     NOT NULL,
+      initial_cents     INTEGER     NOT NULL,
+      discount_percent  INTEGER     NOT NULL,
+      discount_seen_at  TIMESTAMPTZ,
+      checked_at        TIMESTAMPTZ NOT NULL,
+      PRIMARY KEY (steam_app_id, cc)
+    );
+
     CREATE TABLE IF NOT EXISTS email_tokens (
       token       TEXT PRIMARY KEY,
       user_id     UUID REFERENCES users(id) ON DELETE CASCADE,
