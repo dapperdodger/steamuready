@@ -4,6 +4,8 @@ const { pool } = require('./db');
 const igdb = require('./igdb');
 const steamcontroller = require('./steamcontroller');
 const emuready = require('./emuready');
+const steamPrices = require('./steamPrices');
+const { applySteamPrice } = require('./steamPriceRules');
 
 const ITAD_BASE = 'https://api.isthereanydeal.com';
 const STEAM_SHOP_ID = 61;
@@ -22,6 +24,24 @@ const REGIONS = {
 };
 
 const OVERVIEW_TTL = 60 * 60 * 1000; // 1 h
+
+// Correct ITAD overview items with live Steam prices (see steamPriceRules).
+// Returns a new Map; never modifies `items` (which may be the shared overview
+// cache), and corrections are never written back to Redis.
+async function correctWithSteamPrices(items, steamAppIdByItadId, cc, shops) {
+  const out = new Map(items);
+  if (!steamPrices.steamOverlayEnabled()) return out;
+  const steamIds = [...new Set([...steamAppIdByItadId.values()].filter(Boolean))];
+  if (!steamIds.length) return out;
+  const rows = await steamPrices.getSteamPrices(steamIds, cc);
+  const now = new Date();
+  for (const [itadId, item] of items) {
+    const steamAppId = steamAppIdByItadId.get(itadId);
+    if (!steamAppId) continue;
+    out.set(itadId, applySteamPrice(item, rows.get(steamAppId), { shops, steamAppId, now }));
+  }
+  return out;
+}
 
 // Write an incrementally-extended overview map back to Redis WITHOUT resetting
 // its expiry. Re-setting with a fresh PX on every incremental fill meant that
@@ -305,6 +325,17 @@ async function getDealsForTitles(titles, cc = 'us', shops = [], { inlineResolveC
     console.log(`[Store/${cc}/${shopsKey}] overview cache built: ${overviewMap.size} entries`);
   }
 
+  // ── Phase 4b: correct ITAD's Steam data with live Steam prices ────────────
+  const toCorrect = new Map();
+  const steamAppIdByItadId = new Map();
+  for (const title of titles) {
+    const e = titleCache[title.toLowerCase()];
+    if (!e?.id || !overviewMap.has(e.id)) continue;
+    toCorrect.set(e.id, overviewMap.get(e.id));
+    steamAppIdByItadId.set(e.id, e.steamAppId ?? null);
+  }
+  const correctedMap = await correctWithSteamPrices(toCorrect, steamAppIdByItadId, cc, shops);
+
   // ── Phase 5: assemble result Map(titleLower → deal object) ────────────────
   const sym = REGIONS[cc]?.sym ?? '$';
   const result = new Map();
@@ -313,7 +344,7 @@ async function getDealsForTitles(titles, cc = 'us', shops = [], { inlineResolveC
     const titleEntry = titleCache[title.toLowerCase()];
     if (!titleEntry?.id) continue;
 
-    const item = overviewMap.get(titleEntry.id);
+    const item = correctedMap.get(titleEntry.id);
     if (!item?.current) continue;
 
     const current = item.current;
@@ -454,9 +485,18 @@ async function getDealsForItadIds(itadIds, cc = 'us', shops = []) {
     else await redis.set(overviewKey, JSON.stringify([...overviewMap.entries()]), 'PX', OVERVIEW_TTL);
   }
 
+  const toCorrect = new Map();
+  const steamAppIdByItadId = new Map();
+  for (const itadId of itadIds) {
+    if (!overviewMap.has(itadId)) continue;
+    toCorrect.set(itadId, overviewMap.get(itadId));
+    steamAppIdByItadId.set(itadId, titleByItadId.get(itadId)?.steam_app_id ?? null);
+  }
+  const correctedMap = await correctWithSteamPrices(toCorrect, steamAppIdByItadId, cc, shops);
+
   const result = new Map();
   for (const itadId of itadIds) {
-    const item = overviewMap.get(itadId);
+    const item = correctedMap.get(itadId);
     if (!item?.current) continue;
     result.set(itadId, buildItadIdEntry(itadId, titleByItadId.get(itadId), item, cc));
   }
@@ -467,5 +507,6 @@ module.exports = {
   getDealsForTitles, getDealsForItadIds, buildItadIdEntry,
   resolveSteamAppIdsToItadIds, resolveSteamAppIdsToItadIdsStrict, buildExactEntry, buildFallbackEntry, splitForInlineResolution,
   persistGameTitles,
+  correctWithSteamPrices,
   getShops, clearCache, clearPriceCache, mergeIntoOverviewCache, REGIONS, STEAM_SHOP_ID,
 };

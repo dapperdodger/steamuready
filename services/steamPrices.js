@@ -94,6 +94,11 @@ async function listSteamAppIds() {
   return rows.map(r => r.steam_app_id);
 }
 
+// Kill switch: STEAM_PRICES_ENABLED=false turns off the job and read-time correction.
+function steamOverlayEnabled() {
+  return process.env.STEAM_PRICES_ENABLED !== 'false';
+}
+
 // ── Fetching ──────────────────────────────────────────────────────────────────
 // appdetails body → priced apps. Apps with success:false (delisted, not sold in
 // this region) or without price_overview (free, unreleased) are left out.
@@ -189,6 +194,6 @@ async function runPass({
 
 module.exports = {
   upsertSteamPrices, getSteamPrices, listSteamAppIds,
-  parseSteamBatch, fetchSteamBatch, runPass, getLastPass,
+  parseSteamBatch, fetchSteamBatch, runPass, getLastPass, steamOverlayEnabled,
   STEAM_PRICE_LOCK_ID,
 };
